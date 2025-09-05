@@ -1,7 +1,7 @@
 name: Checklist Labeller Approver
 
 on:
-  issue_comment:
+  issues:
     types: 
       - edited
 
@@ -20,44 +20,95 @@ jobs:
         id: checklist-check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMMENT: ${{ github.event.comment.body }}
+          TEXT_BODY: ${{ github.event.issue.body }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
-          LABELS: ${{ toJson(github.event.issue.labels) }}
-          NEEDS_APPROVAL_LABEL: ${{ vars.NEEDS_APPROVAL_LABEL || 'verification-needed' }}
-          APPROVED_LABEL: ${{ vars.APPROVED_LABEL || 'verified' }}
-          CHECKLIST_KEY: ${{ vars.CHECKLIST_KEY || 'verify-checklist' }}
+          LABELS: ${{ github.event.issue.labels }}
+          INCOMPLETE_LABEL: 'needs-verification'
+          COMPLETED_LABEL: 'verified'
+          CHECKLIST_KEY: 'verification-checklist'
         run: |
-          LABEL_FOUND=$(echo "${LABELS}" | jq --arg label "${NEEDS_APPROVAL_LABEL}" 'map(.name // empty) | contains([$label])')
-          if [[ "${LABEL_FOUND}" == "true" ]]; then
+          # Set default outputs
+          echo "status=skipped" >> $GITHUB_OUTPUT
+          echo "message=No action taken" >> $GITHUB_OUTPUT
+
+          if [[ -z "${LABELS}" ]]; then
+            echo "No labels provided. Attempting to fetch labels from the issue."
+            LABEL_NAMES=$(gh issue view $ISSUE_NUMBER --json labels --jq '.labels[].name')
+          else
+            LABEL_NAMES=$(echo "${LABELS}" | jq -r 'map(.name // empty) | .[]')
+          fi
+
+          if [[ -z "${RUN_CHECK_LABEL}" ]] || echo "${LABEL_NAMES}" | grep -wq "${RUN_CHECK_LABEL}"; then
             # Extract the checklist section
-            CHECKLIST_SECTION=$(echo "${COMMENT}" | sed -n "/<!-- key=\"${CHECKLIST_KEY}\" value=\"start\" -->/,/<!-- key=\"${CHECKLIST_KEY}\" value=\"end\" -->/p")
+            CHECKLIST_SECTION=$(echo "${TEXT_BODY}" | sed -n "/<!-- key=\"${CHECKLIST_KEY}\" value=\"start\" -->/,/<!-- key=\"${CHECKLIST_KEY}\" value=\"end\" -->/p")
 
             # Check if the checklist section exists
             if [[ -z "${CHECKLIST_SECTION}" ]]; then
               echo "No checklist section found in the comment."
+              echo "status=no-checklist" >> $GITHUB_OUTPUT
+              echo "message=No checklist section found" >> $GITHUB_OUTPUT
               exit 0
             fi
 
             echo "Found checklist section."
 
-            # Check if all checkboxes are completed
-            if echo "${CHECKLIST_SECTION}" | grep -q '^\- \[ \]'; then
-              echo "Not all checkboxes within the section are completed. Found unchecked boxes: [ ]"
+            # Check if empty checkboxes are present
+            if echo "${CHECKLIST_SECTION}" | grep -q "${REQUIRE_CHECKBOX_PATTERN}"; then
+              echo "Not all checkboxes within the section are completed."
+              echo "status=incomplete" >> $GITHUB_OUTPUT
+              echo "message=Not all checkboxes are completed" >> $GITHUB_OUTPUT
+
+              if [[ -n "${COMPLETED_LABEL}" ]]; then
+                if echo "${LABEL_NAMES}" | grep -wq "${COMPLETED_LABEL}"; then
+                  echo "Removing label: ${COMPLETED_LABEL}"
+                  if ! gh issue edit "${ISSUE_NUMBER}" --remove-label "${COMPLETED_LABEL}"; then
+                    echo "Warning: Failed to remove label ${COMPLETED_LABEL}"
+                  fi
+                fi
+              fi
+
+              if [[ -n "${INCOMPLETE_LABEL}" ]]; then
+                if ! echo "${LABEL_NAMES}" | grep -wq "${INCOMPLETE_LABEL}"; then
+                  echo "Adding label: ${INCOMPLETE_LABEL}"
+                  if ! gh issue edit "${ISSUE_NUMBER}" --add-label "${INCOMPLETE_LABEL}"; then
+                    echo "Warning: Failed to add label ${INCOMPLETE_LABEL}"
+                  fi
+                fi
+              fi
+
               exit 0
             fi
-            
-            # Optional: Verify that there are actually checkboxes present
-            if ! echo "${CHECKLIST_SECTION}" | grep -iq '^\- \[x\]'; then
+
+            # Verify that there are actually completed checkboxes present
+            if ! echo "${CHECKLIST_SECTION}" | grep -q "${COMPLETED_CHECKBOX_PATTERN}"; then
               echo "No completed checkboxes found within the section."
+              echo "status=no-checkboxes" >> $GITHUB_OUTPUT
+              echo "message=No completed checkboxes found" >> $GITHUB_OUTPUT
               exit 0
             fi
 
             echo "All checkboxes in the checklist section are completed!"
-            echo "Adding label: ${APPROVED_LABEL}"
-            gh issue edit "${ISSUE_NUMBER}" --add-label "${APPROVED_LABEL}"
-            echo "Removing label: ${NEEDS_APPROVAL_LABEL}"
-            gh issue edit "${ISSUE_NUMBER}" --remove-label "${NEEDS_APPROVAL_LABEL}"
-          else
-            echo "${NEEDS_APPROVAL_LABEL} label NOT found."
+
+            if [[ -n "${COMPLETED_LABEL}" ]] && ! echo "${LABEL_NAMES}" | grep -wq "${COMPLETED_LABEL}"; then
+              echo "Adding label: ${COMPLETED_LABEL}"
+              if ! gh issue edit "${ISSUE_NUMBER}" --add-label "${COMPLETED_LABEL}"; then
+                echo "Warning: Failed to add label ${COMPLETED_LABEL}"
+              fi
+            fi
+
+            if [[ -n "${INCOMPLETE_LABEL}" ]] && echo "${LABEL_NAMES}" | grep -wq "${INCOMPLETE_LABEL}"; then
+              echo "Removing label: ${INCOMPLETE_LABEL}"
+              if ! gh issue edit "${ISSUE_NUMBER}" --remove-label "${INCOMPLETE_LABEL}"; then
+                echo "Warning: Failed to remove label ${INCOMPLETE_LABEL}"
+              fi
+            fi
+
+            echo "status=completed" >> $GITHUB_OUTPUT
+            echo "message=All checkboxes completed" >> $GITHUB_OUTPUT
             exit 0
           fi
+        
+          echo "${RUN_CHECK_LABEL} label NOT found."
+          echo "status=no-check-label" >> $GITHUB_OUTPUT
+          echo "message=Required run check label not found" >> $GITHUB_OUTPUT
+          exit 0
